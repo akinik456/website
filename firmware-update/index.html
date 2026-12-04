@@ -1,0 +1,94 @@
+<!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width, initial-scale=1"><title>LynraControl Firmware Güncelleme</title><style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #0c1422; color: #edf3fc; }
+    main { max-width: 650px; margin: 45px auto; padding: 0 20px; }
+    h1 { margin-bottom: 4px; font-size: 30px; }
+    .sub { color: #a8b8cd; margin-top: 0; }
+    section { background: #17243a; border: 1px solid #2b3e59; border-radius: 15px; padding: 20px; margin: 18px 0; }
+    h2 { margin: 0 0 14px; font-size: 19px; }
+    .line { display: flex; justify-content: space-between; gap: 12px; margin: 10px 0; }
+    .muted { color: #a8b8cd; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 10px; }
+    button { background: #4c91f6; color: #081321; font-weight: 700; border: 0; border-radius: 9px; padding: 12px 15px; cursor: pointer; }
+    button.secondary { background: #334966; color: #fff; }
+    button:disabled { opacity: .4; cursor: not-allowed; }
+    .note { color: #b8c7da; font-size: 14px; line-height: 1.5; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #0b1525; border-radius: 9px; padding: 12px; max-height: 280px; overflow: auto; font-size: 12px; }
+    progress { width: 100%; height: 15px; }
+    #message { color: #b8d8ff; min-height: 1.5em; }
+  </style></head><body><main><h1>LynraControl</h1><p class="sub">Firmware güncelleme</p><section><h2>Güncelleme bilgileri</h2><p id="details">Link doğrulanıyor...</p><p id="status">Bağlı değil</p><div class="buttons"><button id="connect" disabled>BLE ile bağlan</button><button id="disconnect" class="secondary" disabled>Bağlantıyı kes</button></div></section><section><h2>Güncelleme</h2><p class="note">Makineyi güvenli duruma alın. Güncellemede cihaz STOP olur; yeniden başlatıldığında kayıtlı program çalışabilir. Enerjiyi kesmeyin, sayfayı kapatmayın.</p><div class="buttons"><button id="start" disabled>Güncelle</button><button id="cancel" disabled class="secondary">İptal</button></div><p id="message" role="status"></p><progress id="progress" max="100" value="0"></progress><p id="rate" class="note"></p></section><section><h2>İşlem kaydı</h2><pre id="log">Hazır.</pre></section></main><script>
+'use strict';
+const SERVICE_UUID='8d21a100-64c2-4c3a-9d1e-123456789abc', WRITE_UUID='8d21a101-64c2-4c3a-9d1e-123456789abc', NOTIFY_UUID='8d21a102-64c2-4c3a-9d1e-123456789abc';
+const $=id=>document.getElementById(id);
+let device,rx,tx,pending,seq=1,capacity=0,busy=false,connected=false,cancelled=false,phase='idle',readySize=0,link=null,identity=null,token=location.hash.slice(1);
+function log(t){$('log').textContent+='\n['+new Date().toLocaleTimeString('tr-TR')+'] '+t;$('log').scrollTop=$('log').scrollHeight;}
+function msg(t){$('message').textContent=t;log(t);}
+function calculateCRC32(data) {
+  let crc = 0xFFFFFFFF;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) {
+      crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
+    }
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function putU32LE(data, offset, value) {
+  for (let i = 0; i < 4; i++) data[offset + i] = (value >>> (i * 8)) & 0xFF;
+}
+function getU32LE(data, offset) {
+  return (data[offset] | (data[offset+1] << 8) |
+    (data[offset+2] << 16) | (data[offset+3] << 24)) >>> 0;
+}
+function buildFrame(type, seq, payload = new Uint8Array()) {
+  if (payload.length > 65535) throw new Error('Payload çok büyük');
+  const frame = new Uint8Array(27 + payload.length);
+  frame[0] = 0x4C;
+  frame[1] = 0x43;
+  frame[2] = 1;
+  frame[3] = 23;
+  frame[16] = type;
+  putU32LE(frame, 17, seq);
+  frame[21] = payload.length & 0xFF;
+  frame[22] = (payload.length >>> 8) & 0xFF;
+  frame.set(payload, 23);
+  putU32LE(frame, 23 + payload.length,
+    calculateCRC32(frame.subarray(2, 23 + payload.length)));
+  return frame;
+}
+function parseFrame(data) {
+  if (data.length < 27 || data[0] !== 0x4C || data[1] !== 0x43 ||
+      data[2] !== 1 || data[3] !== 23) return null;
+  const length = data[21] | (data[22] << 8);
+  if (data.length !== 27 + length) return null;
+  const crc = getU32LE(data, data.length - 4);
+  if (crc !== calculateCRC32(data.subarray(2, data.length - 4))) {
+    log('Gelen paket: CRC hatası');
+    return null;
+  }
+  return { type: data[16], seq: getU32LE(data, 17), payload: data.subarray(23, 23 + length) };
+}
+
+
+const API='https://europe-west1-lynracontrol.cloudfunctions.net/';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+const versionText=n=>[n>>>16,(n>>>8)&255,n&255].join('.');
+const textField=b=>new TextDecoder().decode(b.subarray(0,b.indexOf(0)<0?b.length:b.indexOf(0)));
+async function api(name,body={}){const r=await fetch(API+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,...body}),cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(35000)});if(!r.ok)throw Error('Sunucu HTTP '+r.status);const d=await r.json();if(d.ok!==true)throw Error('Sunucu yanıtı geçersiz');return d;}
+function buttons(){ $('connect').disabled=busy||connected||!link||phase==='done'; $('disconnect').disabled=busy||!connected; $('start').disabled=busy||!connected||!identity||phase==='done'; $('start').textContent=phase==='uncertain'||identity?.version===link?.firmware.versionCode?'Versiyonu doğrula ve kaydet':'Güncelle'; $('cancel').disabled=!busy||phase!=='transfer'; }
+function notify(e){const v=e.target.value,f=parseFrame(new Uint8Array(v.buffer,v.byteOffset,v.byteLength));if(!f||!pending||f.type!==pending.reply||f.seq!==pending.seq)return;if(f.type===0x56){if(f.payload.length!==9||f.payload[0]!==pending.cmd)return;pending.resolve({err:getU32LE(f.payload,1),value:getU32LE(f.payload,5)});}else pending.resolve(f.payload.slice());}
+function disconnected(){connected=false;capacity=0;identity=null;rx=null;tx=null;$('status').textContent='Bağlı değil';if(pending)pending.reject(Error('BLE bağlantısı kesildi'));buttons();}
+async function request(cmd,payload=new Uint8Array(),timeout=4000,retries=3,reply=0x56){if(!connected||!rx||pending)throw Error('BLE hazır değil');const n=seq++>>>0,frame=buildFrame(cmd,n,payload);let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});promise.catch(()=>{});const w={seq:n,cmd,reply,resolve,reject};pending=w;try{for(let i=0;i<retries;i++){if(!connected)throw Error('BLE bağlantısı kesildi');if(i)log('Tekrar: '+cmd.toString(16)+' SEQ='+n);if(cmd===0x52 && rx.properties.writeWithoutResponse && typeof rx.writeValueWithoutResponse==="function")await rx.writeValueWithoutResponse(frame);else if(rx.writeValueWithResponse)await rx.writeValueWithResponse(frame);else await rx.writeValue(frame);let timer;try{const r=await Promise.race([promise,new Promise((_,b)=>{timer=setTimeout(()=>b(Error('Yanıt zaman aşımı')),timeout)})]);if(reply!==0x56)return r; if(r.err)throw Error('ESP hata 0x'+r.err.toString(16)+' (komut 0x'+cmd.toString(16)+')');return r.value;}catch(e){if(e.message!=='Yanıt zaman aşımı'||i===retries-1)throw e;}finally{clearTimeout(timer);}}}finally{if(pending===w)pending=null;}}
+
+async function read(cmd,reply,len){const b=await request(cmd,new Uint8Array(),4000,3,reply);if(b.length!==len)throw Error('BLE yanıt boyutu geçersiz');return b;}
+async function inspect(){const id=hex(await read(0x62,0x63,6)).toUpperCase(),version=getU32LE(await read(0x70,0x71,4),0),h=await read(0x76,0x77,65),f=link.firmware;if(id!==link.deviceId||({1:'ESP32',2:'ESP32-S3'})[h[0]]!==f.target||textField(h.subarray(1,33))!==f.model||textField(h.subarray(33))!==f.hardwareVersion)throw Error('Yanlış veya uyumsuz cihaz');if(version>f.versionCode)throw Error('Cihazda daha yeni firmware var');identity={id,version};$('status').textContent='Bağlı: '+id+' · '+versionText(version);return identity;}
+async function attach(){const server=await device.gatt.connect(),service=await server.getPrimaryService(SERVICE_UUID);rx=await service.getCharacteristic(WRITE_UUID);tx=await service.getCharacteristic(NOTIFY_UUID);tx.removeEventListener('characteristicvaluechanged',notify);tx.addEventListener('characteristicvaluechanged',notify);await tx.startNotifications();connected=true;await inspect();capacity=await request(0x50);}
+async function connect(){if(!navigator.bluetooth){msg('Android Chrome veya Windows Chrome ile HTTPS üzerinden açın.');return;}busy=true;buttons();try{device=await navigator.bluetooth.requestDevice({filters:[{name:'LynraControl'}],optionalServices:[SERVICE_UUID]});device.addEventListener('gattserverdisconnected',disconnected);await attach();msg('Cihaz doğrulandı.');}catch(e){msg(e.message);device?.gatt?.disconnect();disconnected();}finally{busy=false;buttons();}}
+async function save(){const i=await inspect();if(i.version!==link.firmware.versionCode)throw Error('Yeni versiyon henüz doğrulanmadı');const pairingCode=new TextDecoder().decode(await read(0x60,0x61,19));if(!/^[A-HJ-NP-Z2-9]{4}(-[A-HJ-NP-Z2-9]{4}){3}$/.test(pairingCode))throw Error('Cihaz pairing kodu geçersiz');const r=await api('completeFirmwareUpdateLink',{deviceId:i.id,pairingCode,firmwareVersion:versionText(i.version)});if(r.deviceId!==i.id||r.firmwareVersionCode!==i.version)throw Error('Kayıt yanıtı geçersiz');phase='done';msg('Güncelleme başarılı. BLE ve Firestore: '+versionText(i.version));}
+async function download(){const f=link.firmware,m=Uint8Array.from(atob(f.manifest),c=>c.charCodeAt(0));if(m.length!==169||getU32LE(m,0)!==f.size||getU32LE(m,4)!==f.versionCode||f.size<24||f.size>4194304||hex(m.subarray(73,105))!==f.sha256||textField(m.subarray(9,41))!==f.model||textField(m.subarray(41,73))!==f.hardwareVersion||({1:'ESP32',2:'ESP32-S3'})[m[8]]!==f.target)throw Error('Manifest uyuşmuyor');const path=`firmware/${f.model}/${f.target}/${f.version}/${f.hardwareVersion}.bin`;if(path!==f.storagePath)throw Error('Dosya yolu geçersiz');const r=await fetch('https://firebasestorage.googleapis.com/v0/b/lynracontrol.firebasestorage.app/o/'+encodeURIComponent(path)+'?alt=media',{signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error('Firmware HTTP '+r.status);const b=new Uint8Array(await r.arrayBuffer());if(b.length!==f.size||b[0]!==0xe9||hex(new Uint8Array(await crypto.subtle.digest('SHA-256',b)))!==f.sha256)throw Error('Firmware SHA-256 veya boyut hatası');return {b,m};}
+async function start(){if(busy||!connected)return;busy=true;buttons();let began=false;try{await inspect();if(identity.version===link.firmware.versionCode){await save();return;}if(phase==='uncertain')throw Error('Önce cihazın yeniden başladığını kontrol edin.');if(!confirm('Makine güvenli durumda mı? Cihaz STOP olacak ve yeniden başlayacak.'))return;link=await api('validateFirmwareUpdateLink');await inspect();phase='transfer';cancelled=false;buttons();msg('Firmware indiriliyor...');const {b,m}=await download();if(cancelled)throw Error('İptal edildi');await inspect();if(b.length>capacity)throw Error('OTA kapasitesi yetersiz');began=true;if(await request(0x51,m,12000)!==0)throw Error('BEGIN hatası');for(let off=0;off<b.length;){if(cancelled)throw Error('İptal edildi');const chunk=b.subarray(off,off+200),p=new Uint8Array(4+chunk.length);putU32LE(p,0,off);p.set(chunk,4);off+=chunk.length;if(await request(0x52,p)!==off)throw Error('Yazma konumu hatası');$('progress').value=100*off/b.length;$('rate').textContent=Math.floor(100*off/b.length)+'%';}if(cancelled)throw Error('İptal edildi');phase='uncertain';buttons();msg('İmaj doğrulanıyor...');if(await request(0x53,new Uint8Array(),15000)!==b.length)throw Error('END hatası');try{await request(0x55,new Uint8Array(),2000,1);}catch(e){log('Yeniden başlatma yanıtı belirsiz.');}await sleep(3000);if(device.gatt.connected)device.gatt.disconnect();for(let i=0;i<3;i++){await sleep(2000);try{await attach();break;}catch(e){device.gatt.disconnect();disconnected();}}if(!connected)throw Error('Tekrar BLE ile bağlanıp versiyonu doğrulayın');await save();}catch(e){if(phase==='transfer'){if(began&&connected)try{await request(0x54);}catch{}phase='idle';}msg('Hata: '+e.message);}finally{busy=false;buttons();}}
+$('connect').onclick=connect;$('disconnect').onclick=()=>device?.gatt.disconnect();$('start').onclick=start;$('cancel').onclick=()=>{cancelled=true;};window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
+(async()=>{try{if(!/^[a-f0-9]{64}$/.test(token))throw Error('Geçersiz güncelleme linki');link=await api('validateFirmwareUpdateLink');$('details').textContent=link.deviceId+' · '+link.firmware.model+' · '+link.firmware.version;msg('Link doğrulandı. BLE ile bağlanın.');}catch(e){msg(e.message);}finally{buttons();}})();
+</script></body></html>

@@ -28,7 +28,7 @@ let device = null, rx = null, tx = null;
 let connected = false, busy = false, nextSeq = 1, pending = null;
 let programJson = null;
 let verifiedCode = null, token = null, delivered = false;
-const API = 'https://us-central1-lynracontrol.cloudfunctions.net/';
+const API = 'https://europe-west1-lynracontrol.cloudfunctions.net/';
 async function api(name, body) {
   const response = await fetch(API + name, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), cache:'no-store', signal:AbortSignal.timeout(40000)});
   const result = await response.json();
